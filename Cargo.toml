@@ -1,0 +1,50 @@
+[package]
+name = "hardware-r"
+version = "0.1.0"
+edition = "2024"
+description = "Windows için hafif, anlık donanım izleyici"
+repository = "https://github.com/ironbabatekkral/hardware-r"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform = "0.3.0"
+raw-window-handle = "0.6"
+
+[dependencies.windows]
+version = "0.62.2"
+features = [
+    "Wdk_Graphics_Direct3D",
+    "Wdk_System_SystemInformation",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+embed-resource = "3.0.12"
+
+# One change against the published crate, described in vendor/README.md.
+[patch.crates-io]
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
