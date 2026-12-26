@@ -790,7 +790,7 @@ fn cpu_panel(s: &Snapshot, theme: Theme) -> Div {
             div()
                 .flex()
                 .justify_between()
-                .child(title("İşlemci"))
+                .child(title("CPU"))
                 .child(div().text_color(theme.muted).child(cpu.name.clone())),
         )
         .child(
@@ -967,8 +967,9 @@ fn gpu_row(gpu: &Gpu, theme: Theme) -> Div {
             bytes(gpu.memory_total)
         )));
     }
+    let kind = if gpu.integrated() { "iGPU" } else { "GPU" };
     row(
-        gpu.name.clone(),
+        format!("{kind} · {}", gpu.name),
         facts,
         Some((&gpu.history, 100.0)),
         Some(gpu.load),

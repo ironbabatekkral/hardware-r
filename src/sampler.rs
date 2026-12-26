@@ -87,6 +87,13 @@ pub struct Gpu {
     nvidia: Option<u32>,
 }
 
+impl Gpu {
+    /// Shares the processor's die, judged by its small dedicated memory.
+    pub fn integrated(&self) -> bool {
+        self.nvidia.is_none() && self.memory_total < 2 << 30
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Disk {
     pub model: String,
@@ -447,7 +454,7 @@ impl Sampler {
             .state
             .gpus
             .iter()
-            .filter(|g| g.nvidia.is_none() && g.memory_total < 2 << 30)
+            .filter(|g| g.integrated())
             .find_map(|g| g.temp);
 
         let mut by_pid: HashMap<usize, f32> = HashMap::new();

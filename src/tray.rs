@@ -126,7 +126,7 @@ fn refresh(window: HWND) {
         let mut data = icon_data(window);
         data.uFlags = NIF_TIP | NIF_MESSAGE;
         data.uCallbackMessage = TRAY_MESSAGE;
-        let tip = format!("hardware-r\nİşlemci %{cpu:.0}\nBellek %{memory:.0}");
+        let tip = format!("hardware-r\nCPU %{cpu:.0}\nBellek %{memory:.0}");
         for (slot, unit) in data.szTip[..127].iter_mut().zip(tip.encode_utf16()) {
             *slot = unit;
         }

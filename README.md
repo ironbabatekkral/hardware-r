@@ -7,7 +7,7 @@ servis veya çekirdek sürücüsü istemez.
 
 ## Ne gösterir
 
-- **İşlemci:** toplam ve çekirdek başına yük, saat hızı, sıcaklık, işlem ve iş parçacığı sayısı
+- **CPU:** toplam ve çekirdek başına yük, saat hızı, sıcaklık, işlem ve iş parçacığı sayısı
 - **Bellek:** fiziksel ve sanal bellek
 - **Ekran kartları:** yük, sıcaklık, saat hızı, bellek. NVIDIA kartlarda istenirse güç
 - **Diskler:** etkinlik, okuma ve yazma hızı, boş alan, sıcaklık
