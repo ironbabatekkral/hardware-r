@@ -222,6 +222,7 @@ struct Counters {
 
 pub struct Sampler {
     interval: Duration,
+    measure_power: bool,
     last: Option<Instant>,
     last_volume_scan: Option<Instant>,
     base_mhz: Option<u32>,
@@ -247,6 +248,7 @@ impl Sampler {
         let name = name.split(" with ").next().unwrap_or_default().trim();
         let mut sampler = Self {
             interval: Duration::ZERO,
+            measure_power: false,
             last: None,
             last_volume_scan: None,
             base_mhz: read_dword(HKEY_LOCAL_MACHINE, cpu_key, w!("~MHz")),
@@ -270,7 +272,8 @@ impl Sampler {
         sampler
     }
 
-    pub fn sample(&mut self, interval: Duration) -> Snapshot {
+    pub fn sample(&mut self, interval: Duration, measure_power: bool) -> Snapshot {
+        self.measure_power = measure_power;
         if self.interval != interval {
             self.interval = interval;
             self.reset_histories();
@@ -419,28 +422,25 @@ impl Sampler {
                 .min(100.0);
             gpu.memory_used = memory.get(&gpu.luid).copied().unwrap_or(0);
 
-            let Some(index) = gpu.nvidia else {
-                gpu.temp = adapter_temperature(gpu.luid);
-                continue;
-            };
             // Querying the NVIDIA driver keeps the GPU powered, so an idle one
             // is left alone while running on battery.
-            gpu.asleep = on_battery && gpu.load < 0.5;
+            gpu.asleep = gpu.nvidia.is_some() && on_battery && gpu.load < 0.5;
+            (gpu.temp, gpu.mhz, gpu.watts) = (None, None, None);
             if gpu.asleep || first {
-                (gpu.temp, gpu.watts, gpu.mhz) = (None, None, None);
-                if gpu.asleep {
-                    self.nvml = None;
-                }
                 continue;
             }
-            if self.nvml.is_none() {
-                self.nvml = Nvml::load();
+            (gpu.temp, gpu.mhz) = adapter_sensors(gpu.luid);
+            if let Some(index) = gpu.nvidia
+                && self.measure_power
+            {
+                if self.nvml.is_none() {
+                    self.nvml = Nvml::load();
+                }
+                gpu.watts = self.nvml.as_ref().and_then(|n| n.watts(index));
             }
-            if let Some(reading) = self.nvml.as_ref().and_then(|n| n.read(index)) {
-                gpu.temp = reading.temp;
-                gpu.watts = reading.watts;
-                gpu.mhz = reading.mhz;
-            }
+        }
+        if !self.measure_power || self.state.gpus.iter().any(|g| g.asleep) {
+            self.nvml = None;
         }
         // On an APU the integrated GPU shares the CPU die and its sensor.
         self.state.cpu.temp = self
@@ -845,7 +845,8 @@ fn list_gpus() -> Vec<Gpu> {
     gpus
 }
 
-fn adapter_temperature(luid: u64) -> Option<f32> {
+/// Temperature in °C and 3D engine clock in MHz, as reported to Task Manager.
+fn adapter_sensors(luid: u64) -> (Option<f32>, Option<u32>) {
     let mut open = D3DKMT_OPENADAPTERFROMLUID {
         AdapterLuid: LUID {
             LowPart: luid as u32,
@@ -854,22 +855,35 @@ fn adapter_temperature(luid: u64) -> Option<f32> {
         ..Default::default()
     };
     if unsafe { D3DKMTOpenAdapterFromLuid(&mut open) }.is_err() {
-        return None;
+        return (None, None);
     }
-    let mut data = D3DKMT_ADAPTER_PERFDATA::default();
-    let mut query = D3DKMT_QUERYADAPTERINFO {
-        hAdapter: open.hAdapter,
-        Type: KMTQAITYPE_ADAPTERPERFDATA,
-        pPrivateDriverData: &mut data as *mut _ as *mut c_void,
-        PrivateDriverDataSize: size_of::<D3DKMT_ADAPTER_PERFDATA>() as u32,
-    };
-    let status = unsafe { D3DKMTQueryAdapterInfo(&mut query) };
+    let adapter: D3DKMT_ADAPTER_PERFDATA = query_adapter(open.hAdapter, KMTQAITYPE_ADAPTERPERFDATA);
+    // Node 0, the default ordinal, is the 3D engine.
+    let node: D3DKMT_NODE_PERFDATA = query_adapter(open.hAdapter, KMTQAITYPE_NODEPERFDATA);
     unsafe {
         let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER {
             hAdapter: open.hAdapter,
         });
     }
-    (status.is_ok() && data.Temperature > 0).then(|| data.Temperature as f32 / 10.0)
+    (
+        (adapter.Temperature > 0).then_some(adapter.Temperature as f32 / 10.0),
+        (node.Frequency > 0).then_some((node.Frequency / 1_000_000) as u32),
+    )
+}
+
+/// Leaves the default (all zero) in place when the driver does not answer.
+fn query_adapter<T: Default>(adapter: u32, kind: KMTQUERYADAPTERINFOTYPE) -> T {
+    let mut data = T::default();
+    let mut query = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: adapter,
+        Type: kind,
+        pPrivateDriverData: &mut data as *mut T as *mut c_void,
+        PrivateDriverDataSize: size_of::<T>() as u32,
+    };
+    match unsafe { D3DKMTQueryAdapterInfo(&mut query) }.is_ok() {
+        true => data,
+        false => T::default(),
+    }
 }
 
 /// Opened without read access, which is what makes it work without admin rights.

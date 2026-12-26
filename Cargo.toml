@@ -38,9 +38,10 @@ features = [
 [build-dependencies]
 embed-resource = "3.0.12"
 
-# One change against the published crate, described in vendor/README.md.
+# Small changes against the published crates, described in vendor/README.md.
 [patch.crates-io]
 gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
 
 [profile.release]
 opt-level = "s"

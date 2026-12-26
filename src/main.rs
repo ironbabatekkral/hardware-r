@@ -33,7 +33,6 @@ fn main() {
         return;
     }
     settings::first_run();
-    settings::prefer_integrated_gpu();
     // Exits on its own when a tray process is already running.
     spawn_self(Some("--tray"));
     ui::run();

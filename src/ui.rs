@@ -99,6 +99,7 @@ struct Monitor {
     on_top: bool,
     autostart: bool,
     minimize_to_tray: bool,
+    gpu_power: bool,
     interval_secs: u32,
     theme: u32,
     title_bar_light: Option<bool>,
@@ -256,7 +257,9 @@ impl Monitor {
             // The first reading needs two measurements, taken close together.
             executor.timer(Duration::from_millis(250)).await;
             loop {
-                let Ok(interval) = this.read_with(cx, |this, _| this.interval_secs) else {
+                let Ok((interval, gpu_power)) =
+                    this.read_with(cx, |this, _| (this.interval_secs, this.gpu_power))
+                else {
                     break;
                 };
                 let interval = Duration::from_secs(interval.into());
@@ -267,7 +270,7 @@ impl Monitor {
                 let snapshot;
                 (sampler, snapshot) = executor
                     .spawn(async move {
-                        let snapshot = sampler.sample(interval);
+                        let snapshot = sampler.sample(interval, gpu_power);
                         (sampler, snapshot)
                     })
                     .await;
@@ -297,6 +300,7 @@ impl Monitor {
             on_top,
             autostart: settings::autostart(),
             minimize_to_tray: settings::enabled(w!("MinimizeToTray"), true),
+            gpu_power: settings::enabled(w!("GpuPower"), false),
             interval_secs: settings::get(w!("IntervalSecs")).unwrap_or(1).clamp(1, 5),
             theme: settings::get(w!("Theme")).unwrap_or(THEME_SYSTEM),
             title_bar_light: None,
@@ -471,6 +475,17 @@ impl Monitor {
                     this.on_top = !this.on_top;
                     settings::set(w!("OnTop"), this.on_top as u32);
                     keep_on_top(window, this.on_top);
+                },
+            ))
+            .child(self.toggle(
+                "NVIDIA güç ölçümü",
+                "Watt değerini de gösterir, yaklaşık 20 MB bellek ekler.",
+                self.gpu_power,
+                theme,
+                cx,
+                |this, _| {
+                    this.gpu_power = !this.gpu_power;
+                    settings::set(w!("GpuPower"), this.gpu_power as u32);
                 },
             ))
             .child(self.choice(

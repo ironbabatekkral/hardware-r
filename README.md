@@ -9,7 +9,7 @@ servis veya çekirdek sürücüsü istemez.
 
 - **İşlemci:** toplam ve çekirdek başına yük, saat hızı, sıcaklık, işlem ve iş parçacığı sayısı
 - **Bellek:** fiziksel ve sanal bellek
-- **Ekran kartları:** yük, sıcaklık, bellek. NVIDIA kartlarda ayrıca güç ve saat hızı
+- **Ekran kartları:** yük, sıcaklık, saat hızı, bellek. NVIDIA kartlarda istenirse güç
 - **Diskler:** etkinlik, okuma ve yazma hızı, boş alan, sıcaklık
 - **Ağ ve pil**
 - **Uygulamalar:** işlemci, bellek ve GPU kullanımına göre sıralanabilir
@@ -25,10 +25,13 @@ süreç olarak açılır, kapatınca tamamen sonlanır.
 
 Ryzen 7 6800H ve 144 Hz ekranda ölçülen değerler:
 
-| Süreç | İşlemci (tek çekirdeğin yüzdesi) | Ayrılan bellek |
-| --- | ---: | ---: |
-| Tepsi | %0 | 2,5 MB |
-| Pencere, boşta | yaklaşık %1,5 | 143 MB |
+| Süreç | İşlemci (tek çekirdeğin yüzdesi) | Ayrılan bellek | Görev Yöneticisi |
+| --- | ---: | ---: | ---: |
+| Tepsi | %0 | 2,5 MB | 2 MB |
+| Pencere, boşta | yaklaşık %2 | 34 MB | 27 MB |
+
+Pencere işlemciyle çizilir. Ekran kartı sürücüsü yüklenmediği için bellek düşük kalır.
+NVIDIA güç ölçümü sürücünün kendi kütüphanesini yükler ve yaklaşık 20 MB ekler, bu yüzden kapalı gelir.
 
 İlk çalıştırmada Windows ile başlama açılır. `Ayarlar` ekranından veya tepsi menüsünden kapatılabilir.
 
@@ -49,5 +52,5 @@ ilk çalıştırmadan önce dosyayı kalıcı bir klasöre koy.
   yoksa gösterilmez.
 - Fan hızı gösterilmez; dizüstülerde okumak yönetici izni ister.
 - Pildeyken boşta olan NVIDIA kartın sıcaklığı okunmaz. Okumak kartı uyanık tutar.
-- `vendor/` altında GPUI'nin Windows katmanının yamalı bir kopyası var, nedeni
+- `vendor/` altında iki GPUI paketinin yamalı kopyası var, nedenleri
   [vendor/README.md](vendor/README.md) içinde.

@@ -6,7 +6,6 @@ const APP: PCWSTR = w!("Software\\hardware-r");
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const APPROVED: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
-const GPU_PREFERENCES: PCWSTR = w!("Software\\Microsoft\\DirectX\\UserGpuPreferences");
 const PERSONALIZE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 const NAME: PCWSTR = w!("hardware-r");
 
@@ -130,18 +129,5 @@ pub fn first_run() {
     if get(w!("Initialized")).is_none() {
         set_autostart(true);
         set(w!("Initialized"), 1);
-    }
-}
-
-/// GPUI renders on the first DXGI adapter. On hybrid laptops this keeps the
-/// monitor itself on the integrated GPU unless the user chose otherwise.
-pub fn prefer_integrated_gpu() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let name = HSTRING::from(exe.as_os_str());
-    let name = PCWSTR(name.as_ptr());
-    if read_string(HKEY_CURRENT_USER, GPU_PREFERENCES, name).is_none() {
-        write_string(GPU_PREFERENCES, name, "GpuPreference=1;");
     }
 }
