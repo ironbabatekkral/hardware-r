@@ -2,8 +2,8 @@
 
 # hardware-r
 
-Windows için anlık donanım izleyici. Rust ve [GPUI](https://gpui.rs) ile yazıldı. Yönetici izni,
-servis veya çekirdek sürücüsü istemez.
+Windows için anlık donanım izleyici. Rust ve [GPUI](https://gpui.rs) ile yazıldı. Servis veya
+çekirdek sürücüsü istemez. Yönetici izni yalnız fan hızı için, istenirse kullanılır.
 
 ## Ne gösterir
 
@@ -13,6 +13,9 @@ servis veya çekirdek sürücüsü istemez.
 - **Diskler:** etkinlik, okuma ve yazma hızı, boş alan, sıcaklık
 - **Ağ ve pil**
 - **Uygulamalar:** işlemci, bellek ve GPU kullanımına göre sıralanabilir
+
+Sol alttaki çark `Ayarlar` ekranını açar. En üstteki büyük gösterge CPU, bellek, GPU, iGPU, disk veya
+ağ olabilir. Satırlar ve uygulama listesi tek tek gizlenebilir.
 
 Bir değer sınırı aşınca turuncuya döner: işlemci 90 °C, ekran kartı 83 °C, disk 70 °C, bellek %90,
 diskte %5'ten az boş alan, pilde %15.
@@ -50,7 +53,8 @@ ilk çalıştırmadan önce dosyayı kalıcı bir klasöre koy.
 
 - İşlemci sıcaklığı tümleşik GPU'nun sensöründen okunur, çünkü ikisi aynı yongadadır. Tümleşik GPU
   yoksa gösterilmez.
-- Fan hızı gösterilmez; dizüstülerde okumak yönetici izni ister.
+- Fan hızı yalnız HP Omen ve Victus dizüstülerde okunur ve yönetici izni ister. `Yönetici izni iste`
+  ayarı açıkken pencere UAC onayıyla açılır. Tepsi her zaman izinsiz çalışır.
 - Pildeyken boşta olan NVIDIA kartın sıcaklığı okunmaz. Okumak kartı uyanık tutar.
 - `vendor/` altında iki GPUI paketinin yamalı kopyası var, nedenleri
   [vendor/README.md](vendor/README.md) içinde.

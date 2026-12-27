@@ -8,6 +8,7 @@ const APPROVED: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const PERSONALIZE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 const NAME: PCWSTR = w!("hardware-r");
+pub const ELEVATE: PCWSTR = w!("Elevate");
 
 pub fn wide(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());

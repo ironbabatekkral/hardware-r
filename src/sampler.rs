@@ -1,3 +1,4 @@
+use crate::fans;
 use crate::nvml::Nvml;
 use crate::settings::{read_dword, read_string, wide};
 use std::collections::HashMap;
@@ -24,6 +25,9 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 pub const HISTORY: usize = 60;
 const VOLUME_RESCAN_SECS: u64 = 10;
+/// Each reading interrupts the BIOS, and fans change slowly.
+const FAN_SECS: u64 = 3;
+const FAN_ATTEMPTS: u32 = 3;
 
 /// One value per sampling interval, oldest first. NaN marks values not measured yet.
 #[derive(Clone, Copy)]
@@ -125,6 +129,14 @@ pub struct Battery {
 }
 
 #[derive(Clone, Default)]
+pub struct Fans {
+    pub cpu: u32,
+    pub gpu: u32,
+    pub error: Option<String>,
+    pub history: History,
+}
+
+#[derive(Clone, Default)]
 pub struct App {
     pub name: String,
     pub count: u32,
@@ -141,6 +153,8 @@ pub struct Snapshot {
     pub disks: Vec<Disk>,
     pub network: Option<Network>,
     pub battery: Option<Battery>,
+    /// Set only when running as administrator on a supported laptop.
+    pub fans: Option<Fans>,
     pub apps: Vec<App>,
 }
 
@@ -236,6 +250,9 @@ pub struct Sampler {
     cpu_times: CpuTimes,
     counters: Counters,
     nvml: Option<Nvml>,
+    fans: Option<fans::Fans>,
+    fan_failures: u32,
+    last_fans: Option<Instant>,
     disks: Vec<DiskHandle>,
     network_totals: Option<(String, u64, u64)>,
     process_times: HashMap<(usize, i64), i64>,
@@ -262,6 +279,9 @@ impl Sampler {
             cpu_times: CpuTimes::default(),
             counters: Counters::open(),
             nvml: None,
+            fans: None,
+            fan_failures: 0,
+            last_fans: None,
             disks: Vec::new(),
             network_totals: None,
             process_times: HashMap::new(),
@@ -275,6 +295,14 @@ impl Sampler {
                 ..Default::default()
             },
         };
+        if crate::is_elevated() && fans::supported() {
+            let mut state = Fans::default();
+            match fans::Fans::open() {
+                Ok(fans) => sampler.fans = Some(fans),
+                Err(error) => state.error = Some(error.message()),
+            }
+            sampler.state.fans = Some(state);
+        }
         sampler.measure();
         sampler
     }
@@ -306,6 +334,7 @@ impl Sampler {
         self.measure_memory();
         let gpu_by_pid = self.measure_gpus(first);
         self.measure_disks(now);
+        self.measure_fans(now);
         self.measure_network(elapsed);
         self.measure_processes(elapsed, &gpu_by_pid);
 
@@ -330,6 +359,9 @@ impl Sampler {
         if let Some(n) = &mut s.network {
             n.history = History::default();
         }
+        if let Some(f) = &mut s.fans {
+            f.history = History::default();
+        }
     }
 
     fn record_histories(&mut self) {
@@ -341,11 +373,42 @@ impl Sampler {
             gpu.history.push(gpu.load);
         }
         for disk in &mut self.disks {
-            disk.info.history.push(disk.info.load);
+            disk.info
+                .history
+                .push((disk.info.read + disk.info.write) as f32);
         }
         s.disks = self.disks.iter().map(|d| d.info.clone()).collect();
         if let Some(n) = &mut s.network {
             n.history.push((n.down + n.up) as f32);
+        }
+        if let Some(f) = &mut s.fans {
+            f.history.push(f.cpu.max(f.gpu) as f32);
+        }
+    }
+
+    fn measure_fans(&mut self, now: Instant) {
+        let (Some(reader), Some(state)) = (&self.fans, &mut self.state.fans) else {
+            return;
+        };
+        if self
+            .last_fans
+            .is_some_and(|t| (now - t).as_secs_f64() < FAN_SECS as f64 - 0.5)
+        {
+            return;
+        }
+        self.last_fans = Some(now);
+        match reader.read() {
+            Ok([cpu, gpu]) => {
+                (state.cpu, state.gpu, state.error) = (cpu, gpu, None);
+                self.fan_failures = 0;
+            }
+            Err(error) => {
+                self.fan_failures += 1;
+                if self.fan_failures == FAN_ATTEMPTS {
+                    state.error = Some(error.message());
+                    self.fans = None;
+                }
+            }
         }
     }
 

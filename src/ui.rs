@@ -1,5 +1,8 @@
-use crate::sampler::{Battery, Disk, Gpu, HISTORY, History, Network, Sampler, Snapshot};
+use crate::sampler::{
+    Battery, Cpu, Disk, Fans, Gpu, HISTORY, History, Memory, Network, Sampler, Snapshot,
+};
 use crate::settings;
+use crate::{elevate, fans, is_elevated};
 use gpui::{
     App, Bounds, Context, Div, FocusHandle, FontWeight, Hsla, KeyBinding, PathBuilder, Pixels,
     Role, SharedString, Stateful, TitlebarOptions, Toggled, Window, WindowAppearance, WindowBounds,
@@ -11,7 +14,8 @@ use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    ChangeWindowMessageFilterEx, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, MSGFLT_ALLOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, WM_CLOSE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -20,7 +24,8 @@ pub const WINDOW_CLASS: PCWSTR = w!("Zed::Window");
 const DEFAULT_SIZE: (f32, f32) = (500.0, 820.0);
 const MIN_SIZE: (f32, f32) = (440.0, 420.0);
 const MARGIN: Pixels = px(20.0);
-const TRACE_WIDTH: Pixels = px(92.0);
+const TRACE_WIDTH: Pixels = px(80.0);
+const READING_WIDTH: Pixels = px(84.0);
 const VALUE_WIDTH: Pixels = px(72.0);
 const LISTED_APPS: usize = 30;
 
@@ -91,6 +96,30 @@ enum Sort {
     Gpu,
 }
 
+/// Stored in the registry by number, so existing values must not move.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Cpu = 0,
+    Gpu = 1,
+    Igpu = 2,
+    Memory = 3,
+    Disk = 4,
+    Network = 5,
+    Battery = 6,
+    Fan = 7,
+}
+
+const KINDS: [(&str, Kind); 8] = [
+    ("CPU", Kind::Cpu),
+    ("Bellek", Kind::Memory),
+    ("GPU", Kind::Gpu),
+    ("iGPU", Kind::Igpu),
+    ("Fan", Kind::Fan),
+    ("Disk", Kind::Disk),
+    ("Ağ", Kind::Network),
+    ("Pil", Kind::Battery),
+];
+
 struct Monitor {
     focus: FocusHandle,
     snapshot: Option<Snapshot>,
@@ -100,8 +129,14 @@ struct Monitor {
     autostart: bool,
     minimize_to_tray: bool,
     gpu_power: bool,
+    elevate: bool,
     interval_secs: u32,
     theme: u32,
+    /// The `Kind` shown large at the top.
+    headline: u32,
+    /// One bit per `Kind` listed below the headline.
+    rows: u32,
+    show_apps: bool,
     title_bar_light: Option<bool>,
 }
 
@@ -251,6 +286,17 @@ impl Monitor {
         }
 
         let handle = native_handle(window).unwrap_or_default();
+        if is_elevated() {
+            // Otherwise Windows drops the close request of the tray's exit command.
+            unsafe {
+                let _ = ChangeWindowMessageFilterEx(
+                    HWND(handle as *mut c_void),
+                    WM_CLOSE,
+                    MSGFLT_ALLOW,
+                    None,
+                );
+            }
+        }
         cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             let mut sampler = executor.spawn(async { Sampler::new() }).await;
@@ -301,8 +347,12 @@ impl Monitor {
             autostart: settings::autostart(),
             minimize_to_tray: settings::enabled(w!("MinimizeToTray"), true),
             gpu_power: settings::enabled(w!("GpuPower"), false),
+            elevate: settings::enabled(settings::ELEVATE, false),
             interval_secs: settings::get(w!("IntervalSecs")).unwrap_or(1).clamp(1, 5),
             theme: settings::get(w!("Theme")).unwrap_or(THEME_SYSTEM),
+            headline: settings::get(w!("Headline")).unwrap_or(Kind::Cpu as u32),
+            rows: settings::get(w!("Rows")).unwrap_or(u32::MAX),
+            show_apps: settings::enabled(w!("ShowApps"), true),
             title_bar_light: None,
         }
     }
@@ -435,6 +485,14 @@ impl Monitor {
     }
 
     fn settings_panel(&self, theme: Theme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let found = self.snapshot.as_ref().map(readings).unwrap_or_default();
+        let present: Vec<_> = KINDS
+            .into_iter()
+            .filter(|(_, kind)| found.iter().any(|r| r.kind == *kind))
+            .map(|(name, kind)| (name, kind as u32))
+            .collect();
+        let mut headlines = present.clone();
+        headlines.retain(|&(_, kind)| kind != Kind::Battery as u32);
         div()
             .id("settings")
             .flex_1()
@@ -443,13 +501,48 @@ impl Monitor {
             .px(MARGIN)
             .py(px(14.0))
             .child(title("Ayarlar").pb(px(8.0)))
+            .child(self.chips(
+                "Büyük gösterge",
+                "Pencerenin en üstünde durur.",
+                &headlines,
+                |this, value| this.headline == value,
+                theme,
+                cx,
+                |this, value| {
+                    this.headline = value;
+                    settings::set(w!("Headline"), value);
+                },
+            ))
+            .child(self.chips(
+                "Listelenen satırlar",
+                "Büyük göstergenin altında görünenler.",
+                &present,
+                |this, value| this.rows & 1 << value != 0,
+                theme,
+                cx,
+                |this, value| {
+                    this.rows ^= 1 << value;
+                    settings::set(w!("Rows"), this.rows);
+                },
+            ))
+            .child(self.toggle(
+                "Uygulama listesi",
+                "Alttaki CPU, bellek ve GPU tablosu.",
+                self.show_apps,
+                theme,
+                cx,
+                |this, _, _| {
+                    this.show_apps = !this.show_apps;
+                    settings::set(w!("ShowApps"), this.show_apps as u32);
+                },
+            ))
             .child(self.toggle(
                 "Windows ile başlat",
                 "Oturum açılınca tepside hazır bekler.",
                 self.autostart,
                 theme,
                 cx,
-                |this, _| {
+                |this, _, _| {
                     settings::set_autostart(!this.autostart);
                     this.autostart = settings::autostart();
                 },
@@ -460,7 +553,7 @@ impl Monitor {
                 self.minimize_to_tray,
                 theme,
                 cx,
-                |this, _| {
+                |this, _, _| {
                     this.minimize_to_tray = !this.minimize_to_tray;
                     settings::set(w!("MinimizeToTray"), this.minimize_to_tray as u32);
                 },
@@ -471,7 +564,7 @@ impl Monitor {
                 self.on_top,
                 theme,
                 cx,
-                |this, window| {
+                |this, window, _| {
                     this.on_top = !this.on_top;
                     settings::set(w!("OnTop"), this.on_top as u32);
                     keep_on_top(window, this.on_top);
@@ -483,11 +576,21 @@ impl Monitor {
                 self.gpu_power,
                 theme,
                 cx,
-                |this, _| {
+                |this, _, _| {
                     this.gpu_power = !this.gpu_power;
                     settings::set(w!("GpuPower"), this.gpu_power as u32);
                 },
             ))
+            .when(fans::supported(), |d| {
+                d.child(self.toggle(
+                    "Yönetici izni iste",
+                    "Fan hızı için gerekir. Pencere her açılışta Windows onayı (UAC) sorar.",
+                    self.elevate,
+                    theme,
+                    cx,
+                    Self::toggle_elevate,
+                ))
+            })
             .child(self.choice(
                 "Ölçüm aralığı",
                 "Uzun aralık daha az işlemci harcar.",
@@ -518,13 +621,37 @@ impl Monitor {
             ))
     }
 
+    fn toggle_elevate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.elevate = !self.elevate;
+        settings::set(settings::ELEVATE, self.elevate as u32);
+        if !self.elevate || is_elevated() {
+            return;
+        }
+        // Reopens as administrator right away. The prompt blocks its caller.
+        let answer = cx.background_executor().spawn(async { elevate() });
+        cx.spawn_in(window, async move |this, cx| {
+            let accepted = answer.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if accepted {
+                    save_bounds(window);
+                    window.remove_window();
+                } else {
+                    this.elevate = false;
+                    settings::set(settings::ELEVATE, 0);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn choice(
         &self,
         label: &'static str,
         hint: &'static str,
         current: u32,
-        options: &'static [(&'static str, u32)],
+        options: &[(&'static str, u32)],
         theme: Theme,
         cx: &mut Context<Self>,
         change: fn(&mut Self, u32),
@@ -540,35 +667,36 @@ impl Monitor {
                     .flex()
                     .gap(px(4.0))
                     .children(options.iter().map(|&(name, value)| {
-                        let active = value == current;
-                        div()
-                            .id(name)
-                            .role(Role::RadioButton)
-                            .aria_label(format!("{label}: {name}"))
-                            .aria_toggled(if active {
-                                Toggled::True
-                            } else {
-                                Toggled::False
-                            })
-                            .tab_index(0)
-                            .h(px(28.0))
-                            .px(px(9.0))
-                            .flex()
-                            .items_center()
-                            .rounded(px(3.0))
-                            .border_1()
-                            .border_color(if active { theme.muted } else { theme.line })
-                            .text_color(if active { theme.text } else { theme.muted })
-                            .when(active, |d| d.bg(theme.track))
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(theme.text))
-                            .active(|s| s.bg(theme.track))
-                            .focus_visible(|s| s.border_color(theme.trace))
-                            .child(name)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                change(this, value);
-                                cx.notify();
-                            }))
+                        chip(label, name, value, value == current, theme, cx, change)
+                    })),
+            )
+    }
+
+    /// Like `choice`, with the options on their own line because there are many.
+    #[allow(clippy::too_many_arguments)]
+    fn chips(
+        &self,
+        label: &'static str,
+        hint: &'static str,
+        options: &[(&'static str, u32)],
+        active: fn(&Self, u32) -> bool,
+        theme: Theme,
+        cx: &mut Context<Self>,
+        change: fn(&mut Self, u32),
+    ) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .py(px(8.0))
+            .child(setting_text(label, hint, theme))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .children(options.iter().map(|&(name, value)| {
+                        chip(label, name, value, active(self, value), theme, cx, change)
                     })),
             )
     }
@@ -591,7 +719,7 @@ impl Monitor {
             .justify_between()
             .pl(px(12.0))
             .pr(MARGIN)
-            .py(px(6.0))
+            .py(px(4.0))
             .border_t_1()
             .border_color(theme.line)
             .child(
@@ -600,17 +728,18 @@ impl Monitor {
                     .role(Role::Button)
                     .aria_label(label)
                     .tab_index(0)
-                    .h(px(28.0))
-                    .px(px(8.0))
+                    .size(px(32.0))
                     .flex()
                     .items_center()
+                    .justify_center()
                     .rounded(px(3.0))
                     .border_1()
                     .border_color(gpui::transparent_black())
+                    .when(self.settings_open, |d| d.bg(theme.track))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.track))
                     .focus_visible(|s| s.border_color(theme.trace))
-                    .child(label)
+                    .child(gear(theme.text).size(px(20.0)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.settings_open = !this.settings_open;
                         cx.notify();
@@ -636,7 +765,7 @@ impl Monitor {
         on: bool,
         theme: Theme,
         cx: &mut Context<Self>,
-        change: fn(&mut Self, &Window),
+        change: fn(&mut Self, &mut Window, &mut Context<Self>),
     ) -> Stateful<Div> {
         div()
             .id(label)
@@ -665,7 +794,7 @@ impl Monitor {
                     .when(on, |d| d.child(div().size_full().bg(theme.trace))),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                change(this, window);
+                change(this, window, cx);
                 cx.notify();
             }))
     }
@@ -717,20 +846,14 @@ impl Render for Monitor {
             );
         };
 
-        let hardware = div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .px(MARGIN)
-            .py(px(6.0))
-            .border_t_1()
-            .border_b_1()
-            .border_color(theme.line)
-            .children(memory_rows(s, theme))
-            .children(s.gpus.iter().map(|gpu| gpu_row(gpu, theme)))
-            .children(s.disks.iter().map(|disk| disk_row(disk, theme)))
-            .children(s.network.iter().map(|network| network_row(network, theme)))
-            .children(s.battery.iter().map(|battery| battery_row(battery, theme)));
+        let mut readings = readings(s);
+        let top = readings
+            .iter()
+            .position(|r| r.kind as u32 == self.headline)
+            .unwrap_or(0);
+        let headline = readings.remove(top);
+        readings.retain(|r| self.rows & 1 << r.kind as u32 != 0);
+        let cores = (headline.kind == Kind::Cpu).then(|| s.cpu.cores.clone());
         // Short windows scroll everything above the footer, so the settings
         // button stays reachable at any height.
         root.child(
@@ -741,9 +864,28 @@ impl Render for Monitor {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .child(cpu_panel(s, theme))
-                .child(hardware)
-                .child(self.apps_table(s, theme, cx).min_h(px(160.0))),
+                .child(headline_panel(headline, cores, theme))
+                .when(!readings.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .px(MARGIN)
+                            .py(px(6.0))
+                            .border_t_1()
+                            .border_color(theme.line)
+                            .children(readings.into_iter().map(|r| row(r, theme))),
+                    )
+                })
+                .when(self.show_apps, |d| {
+                    d.child(
+                        self.apps_table(s, theme, cx)
+                            .min_h(px(160.0))
+                            .border_t_1()
+                            .border_color(theme.line),
+                    )
+                }),
         )
         .child(self.footer(theme, cx))
     }
@@ -763,22 +905,34 @@ fn setting_text(label: &'static str, hint: &'static str, theme: Theme) -> Div {
         )
 }
 
-fn cpu_panel(s: &Snapshot, theme: Theme) -> Div {
-    let cpu = &s.cpu;
-    let cores = cpu.cores.clone();
-    let mut facts = Vec::new();
-    if let Some(mhz) = cpu.mhz {
-        facts.push(Fact::plain(format!(
-            "{} GHz",
-            decimal(mhz as f64 / 1000.0, 2)
-        )));
-    }
-    if let Some(temp) = cpu.temp {
-        facts.push(Fact::temperature(temp, HOT_CPU));
-    }
-    facts.push(Fact::plain(format!("{} işlem", cpu.processes)));
-    facts.push(Fact::plain(format!("{} iş parçacığı", cpu.threads)));
+/// One measured device, drawn either large at the top or as a row.
+struct Reading {
+    kind: Kind,
+    name: String,
+    model: String,
+    facts: Vec<Fact>,
+    /// Shown only at the top, where there is room.
+    extra: Vec<Fact>,
+    history: Option<(History, f32)>,
+    value: (String, &'static str),
+    warn: bool,
+}
 
+fn readings(s: &Snapshot) -> Vec<Reading> {
+    let mut all = vec![cpu_reading(&s.cpu)];
+    all.extend(memory_readings(&s.memory));
+    all.extend(s.gpus.iter().map(gpu_reading));
+    all.extend(s.fans.iter().map(fan_reading));
+    all.extend(s.disks.iter().map(disk_reading));
+    all.extend(s.network.iter().map(network_reading));
+    all.extend(s.battery.iter().map(battery_reading));
+    all
+}
+
+fn headline_panel(reading: Reading, cores: Option<Vec<f32>>, theme: Theme) -> Div {
+    let (number, unit) = reading.value;
+    let mut facts = reading.facts;
+    facts.extend(reading.extra);
     div()
         .flex()
         .flex_col()
@@ -790,8 +944,14 @@ fn cpu_panel(s: &Snapshot, theme: Theme) -> Div {
             div()
                 .flex()
                 .justify_between()
-                .child(title("CPU"))
-                .child(div().text_color(theme.muted).child(cpu.name.clone())),
+                .gap(px(12.0))
+                .child(title(reading.name).flex_none())
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(theme.muted)
+                        .child(reading.model),
+                ),
         )
         .child(
             div()
@@ -800,41 +960,128 @@ fn cpu_panel(s: &Snapshot, theme: Theme) -> Div {
                 .mt(px(4.0))
                 .child(
                     div()
-                        .w(px(132.0))
+                        .flex()
+                        .items_end()
+                        .gap(px(6.0))
+                        .w(px(if unit.is_empty() { 132.0 } else { 176.0 }))
                         .flex_none()
-                        .text_size(px(54.0))
-                        .line_height(px(58.0))
-                        .font_weight(FontWeight::LIGHT)
-                        .child(percent(cpu.load)),
+                        .when(reading.warn, |d| d.text_color(theme.warn))
+                        .child(
+                            div()
+                                .text_size(px(54.0))
+                                .line_height(px(58.0))
+                                .font_weight(FontWeight::LIGHT)
+                                .child(number),
+                        )
+                        .child(div().pb(px(8.0)).text_size(px(16.0)).child(unit)),
                 )
-                .child(trace(&cpu.history, 100.0, theme).flex_1().h(px(58.0))),
+                .children(
+                    reading
+                        .history
+                        .map(|(history, max)| trace(history, max, theme).flex_1().h(px(58.0))),
+                ),
         )
-        .child(
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, _| {
-                    let gap = px(4.0);
-                    let count = cores.len().max(1) as f32;
-                    let width = (bounds.size.width + gap) / count - gap;
-                    for (i, load) in cores.iter().enumerate() {
-                        let x = bounds.origin.x + (width + gap) * i as f32;
-                        let height = bounds.size.height * (load / 100.0);
-                        window.paint_quad(fill(
-                            Bounds::new(point(x, bounds.origin.y), size(width, bounds.size.height)),
-                            theme.track,
-                        ));
-                        window.paint_quad(fill(
-                            Bounds::new(point(x, bounds.bottom() - height), size(width, height)),
-                            theme.trace,
-                        ));
-                    }
-                },
-            )
-            .w_full()
-            .h(px(24.0))
-            .mt(px(10.0)),
-        )
+        .children(cores.map(|cores| core_bars(cores, theme)))
         .child(facts_line(facts, theme).mt(px(8.0)))
+}
+
+fn core_bars(cores: Vec<f32>, theme: Theme) -> gpui::Canvas<()> {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let gap = px(4.0);
+            let count = cores.len().max(1) as f32;
+            let width = (bounds.size.width + gap) / count - gap;
+            for (i, load) in cores.iter().enumerate() {
+                let x = bounds.origin.x + (width + gap) * i as f32;
+                let height = bounds.size.height * (load / 100.0);
+                window.paint_quad(fill(
+                    Bounds::new(point(x, bounds.origin.y), size(width, bounds.size.height)),
+                    theme.track,
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(point(x, bounds.bottom() - height), size(width, height)),
+                    theme.trace,
+                ));
+            }
+        },
+    )
+    .w_full()
+    .h(px(24.0))
+    .mt(px(10.0))
+}
+
+fn chip(
+    group: &'static str,
+    name: &'static str,
+    value: u32,
+    active: bool,
+    theme: Theme,
+    cx: &mut Context<Monitor>,
+    change: fn(&mut Monitor, u32),
+) -> Stateful<Div> {
+    let label = SharedString::from(format!("{group}: {name}"));
+    div()
+        .id(label.clone())
+        .role(Role::RadioButton)
+        .aria_label(label)
+        .aria_toggled(if active {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .tab_index(0)
+        .h(px(28.0))
+        .px(px(9.0))
+        .flex()
+        .items_center()
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(if active { theme.muted } else { theme.line })
+        .text_color(if active { theme.text } else { theme.muted })
+        .when(active, |d| d.bg(theme.track))
+        .cursor_pointer()
+        .hover(|s| s.text_color(theme.text))
+        .active(|s| s.bg(theme.track))
+        .focus_visible(|s| s.border_color(theme.trace))
+        .child(name)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            change(this, value);
+            cx.notify();
+        }))
+}
+
+/// Settings glyph: eight teeth around a hub.
+fn gear(color: Hsla) -> gpui::Canvas<()> {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let center = bounds.center();
+            let unit = bounds.size.width / 20.0;
+            let at = |radius: f32, degrees: f32| {
+                let (sin, cos) = degrees.to_radians().sin_cos();
+                point(
+                    center.x + unit * (radius * cos),
+                    center.y + unit * (radius * sin),
+                )
+            };
+            let teeth = (0..8).flat_map(|tooth| {
+                let middle = tooth as f32 * 45.0;
+                [(6.2, -14.0), (8.6, -9.0), (8.6, 9.0), (6.2, 14.0)]
+                    .map(|(radius, offset)| at(radius, middle + offset))
+            });
+            let hub = (0..24).map(|i| at(2.7, i as f32 * 15.0));
+            for outline in [teeth.collect::<Vec<_>>(), hub.collect()] {
+                let mut path = PathBuilder::stroke(px(1.4));
+                path.move_to(outline[0]);
+                outline[1..].iter().for_each(|p| path.line_to(*p));
+                path.close();
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
 }
 
 struct Fact {
@@ -878,14 +1125,13 @@ fn title(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-fn row(
-    name: String,
-    facts: Vec<Fact>,
-    history: Option<(&History, f32)>,
-    value: Option<f32>,
-    warn: bool,
-    theme: Theme,
-) -> Div {
+fn row(reading: Reading, theme: Theme) -> Div {
+    let (number, unit) = reading.value;
+    let name = if reading.model.is_empty() {
+        reading.name
+    } else {
+        format!("{} · {}", reading.name, reading.model)
+    };
     div()
         .flex()
         .items_center()
@@ -898,56 +1144,85 @@ fn row(
                 .min_w_0()
                 .gap(px(1.0))
                 .child(title(name).truncate())
-                .child(facts_line(facts, theme)),
+                .child(facts_line(reading.facts, theme)),
         )
-        .children(history.map(|(history, max)| {
-            // A row without a headline value gives that room to its trace.
-            let width = match value {
-                Some(_) => TRACE_WIDTH,
-                None => TRACE_WIDTH + VALUE_WIDTH,
-            };
+        .children(reading.history.map(|(history, max)| {
             trace(history, max, theme)
                 .flex_none()
-                .w(width)
+                .w(TRACE_WIDTH)
                 .h(px(26.0))
                 .ml(px(12.0))
         }))
-        .children(value.map(|value| {
+        .child(
             div()
-                .w(VALUE_WIDTH)
+                .flex()
+                .items_end()
+                .justify_end()
+                .gap(px(3.0))
+                .w(READING_WIDTH)
                 .flex_none()
-                .text_right()
-                .text_size(px(20.0))
-                .when(warn, |d| d.text_color(theme.warn))
-                .child(percent(value))
-        }))
+                .when(reading.warn, |d| d.text_color(theme.warn))
+                .child(div().text_size(px(20.0)).child(number))
+                .when(!unit.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .pb(px(3.0))
+                            .text_size(px(11.0))
+                            .text_color(theme.muted)
+                            .child(unit),
+                    )
+                }),
+        )
 }
 
-fn memory_rows(s: &Snapshot, theme: Theme) -> [Div; 2] {
-    let m = &s.memory;
+fn cpu_reading(cpu: &Cpu) -> Reading {
+    let mut facts = Vec::new();
+    if let Some(mhz) = cpu.mhz {
+        facts.push(Fact::plain(format!(
+            "{} GHz",
+            decimal(mhz as f64 / 1000.0, 2)
+        )));
+    }
+    if let Some(temp) = cpu.temp {
+        facts.push(Fact::temperature(temp, HOT_CPU));
+    }
+    facts.push(Fact::plain(format!("{} işlem", cpu.processes)));
+    Reading {
+        kind: Kind::Cpu,
+        name: "CPU".into(),
+        model: cpu.name.clone(),
+        facts,
+        extra: vec![Fact::plain(format!("{} iş parçacığı", cpu.threads))],
+        history: Some((cpu.history, 100.0)),
+        value: percent(cpu.load),
+        warn: false,
+    }
+}
+
+fn memory_readings(m: &Memory) -> [Reading; 2] {
     [
-        ("Bellek", m.used, m.total, m.load, &m.history),
+        ("Bellek", m.used, m.total, m.load, m.history),
         (
             "Sanal bellek",
             m.virtual_used,
             m.virtual_total,
             m.virtual_load,
-            &m.virtual_history,
+            m.virtual_history,
         ),
     ]
-    .map(|(name, used, total, load, history)| {
-        row(
-            name.into(),
-            vec![Fact::plain(format!("{} / {}", bytes(used), bytes(total)))],
-            Some((history, 100.0)),
-            Some(load),
-            load >= FULL_MEMORY,
-            theme,
-        )
+    .map(|(name, used, total, load, history)| Reading {
+        kind: Kind::Memory,
+        name: name.into(),
+        model: String::new(),
+        facts: vec![Fact::plain(format!("{} / {}", bytes(used), bytes(total)))],
+        extra: Vec::new(),
+        history: Some((history, 100.0)),
+        value: percent(load),
+        warn: load >= FULL_MEMORY,
     })
 }
 
-fn gpu_row(gpu: &Gpu, theme: Theme) -> Div {
+fn gpu_reading(gpu: &Gpu) -> Reading {
     let mut facts = Vec::new();
     if gpu.asleep {
         facts.push(Fact::plain("boşta, pil için uyandırılmıyor".into()));
@@ -967,18 +1242,54 @@ fn gpu_row(gpu: &Gpu, theme: Theme) -> Div {
             bytes(gpu.memory_total)
         )));
     }
-    let kind = if gpu.integrated() { "iGPU" } else { "GPU" };
-    row(
-        format!("{kind} · {}", gpu.name),
+    let (kind, name) = if gpu.integrated() {
+        (Kind::Igpu, "iGPU")
+    } else {
+        (Kind::Gpu, "GPU")
+    };
+    Reading {
+        kind,
+        name: name.into(),
+        model: gpu.name.clone(),
         facts,
-        Some((&gpu.history, 100.0)),
-        Some(gpu.load),
-        false,
-        theme,
-    )
+        extra: Vec::new(),
+        history: Some((gpu.history, 100.0)),
+        value: percent(gpu.load),
+        warn: false,
+    }
 }
 
-fn disk_row(disk: &Disk, theme: Theme) -> Div {
+fn fan_reading(fans: &Fans) -> Reading {
+    // Full height at the usual top speed of a laptop fan.
+    const FULL: f32 = 5000.0;
+    let (facts, value) = match &fans.error {
+        Some(error) => (
+            vec![Fact::plain(format!("okunamadı: {error}"))],
+            ("-".into(), ""),
+        ),
+        None => (
+            vec![
+                Fact::plain(format!("CPU {}", fans.cpu)),
+                Fact::plain(format!("GPU {}", fans.gpu)),
+            ],
+            (fans.cpu.max(fans.gpu).to_string(), "rpm"),
+        ),
+    };
+    Reading {
+        kind: Kind::Fan,
+        name: "Fan".into(),
+        model: String::new(),
+        facts,
+        extra: Vec::new(),
+        history: Some((fans.history, fans.history.max().max(FULL))),
+        value,
+        warn: false,
+    }
+}
+
+fn disk_reading(disk: &Disk) -> Reading {
+    // Same idea as the network trace: background writes should stay flat.
+    const QUIET: f32 = 10.0 * 1024.0 * 1024.0;
     let mut facts = vec![Fact {
         text: format!("{} boş", bytes(disk.free)),
         warn: (disk.free as f64) < disk.total as f64 * LOW_DISK,
@@ -988,33 +1299,37 @@ fn disk_row(disk: &Disk, theme: Theme) -> Div {
     }
     facts.push(Fact::plain(format!("oku {}", rate(disk.read))));
     facts.push(Fact::plain(format!("yaz {}", rate(disk.write))));
-    row(
-        format!("{} {}", disk.letters, disk.model),
+    Reading {
+        kind: Kind::Disk,
+        name: disk.letters.clone(),
+        model: disk.model.clone(),
         facts,
-        Some((&disk.history, 100.0)),
-        Some(disk.load),
-        false,
-        theme,
-    )
+        extra: vec![Fact::plain(format!("etkin %{:.0}", disk.load))],
+        history: Some((disk.history, disk.history.max().max(QUIET))),
+        value: rate_parts(disk.read + disk.write),
+        warn: false,
+    }
 }
 
-fn network_row(network: &Network, theme: Theme) -> Div {
+fn network_reading(network: &Network) -> Reading {
     // Scaled to the busiest second shown, but never so far that idle chatter looks busy.
     const QUIET: f32 = 256.0 * 1024.0;
-    row(
-        network.name.clone(),
-        vec![
+    Reading {
+        kind: Kind::Network,
+        name: network.name.clone(),
+        model: String::new(),
+        facts: vec![
             Fact::plain(format!("indirme {}", rate(network.down))),
             Fact::plain(format!("yükleme {}", rate(network.up))),
         ],
-        Some((&network.history, network.history.max().max(QUIET))),
-        None,
-        false,
-        theme,
-    )
+        extra: Vec::new(),
+        history: Some((network.history, network.history.max().max(QUIET))),
+        value: rate_parts(network.down + network.up),
+        warn: false,
+    }
 }
 
-fn battery_row(battery: &Battery, theme: Theme) -> Div {
+fn battery_reading(battery: &Battery) -> Reading {
     let mut facts = vec![Fact::plain(
         match (battery.on_ac, battery.charging) {
             (_, true) => "şarj oluyor",
@@ -1033,18 +1348,20 @@ fn battery_row(battery: &Battery, theme: Theme) -> Div {
             minutes % 60
         )));
     }
-    row(
-        "Pil".into(),
+    Reading {
+        kind: Kind::Battery,
+        name: "Pil".into(),
+        model: String::new(),
         facts,
-        None,
-        Some(battery.percent),
-        !battery.on_ac && battery.percent <= LOW_BATTERY,
-        theme,
-    )
+        extra: Vec::new(),
+        history: None,
+        value: percent(battery.percent),
+        warn: !battery.on_ac && battery.percent <= LOW_BATTERY,
+    }
 }
 
 /// The last 60 readings, newest at the right edge.
-fn trace(history: &History, max: f32, theme: Theme) -> gpui::Canvas<()> {
+fn trace(history: History, max: f32, theme: Theme) -> gpui::Canvas<()> {
     let values = history.0;
     canvas(
         |_, _, _| {},
@@ -1096,8 +1413,8 @@ fn decimal(value: f64, digits: usize) -> String {
     format!("{value:.digits$}").replace('.', ",")
 }
 
-fn percent(value: f32) -> String {
-    format!("%{value:.0}")
+fn percent(value: f32) -> (String, &'static str) {
+    (format!("%{value:.0}"), "")
 }
 
 fn percent1(value: f32) -> String {
@@ -1116,11 +1433,21 @@ fn bytes(value: u64) -> String {
     }
 }
 
-fn rate(per_second: f64) -> String {
+fn rate_parts(per_second: f64) -> (String, &'static str) {
     let kb = per_second / 1024.0;
+    let mb = kb / 1024.0;
     if kb < 1000.0 {
-        format!("{kb:.0} KB/sn")
+        (format!("{kb:.0}"), "KB/sn")
+    } else if mb < 100.0 {
+        (decimal(mb, 1), "MB/sn")
+    } else if mb < 1000.0 {
+        (format!("{mb:.0}"), "MB/sn")
     } else {
-        format!("{} MB/sn", decimal(kb / 1024.0, 1))
+        (decimal(mb / 1024.0, 1), "GB/sn")
     }
+}
+
+fn rate(per_second: f64) -> String {
+    let (number, unit) = rate_parts(per_second);
+    format!("{number} {unit}")
 }
