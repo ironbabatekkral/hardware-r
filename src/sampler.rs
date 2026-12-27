@@ -28,6 +28,8 @@ const VOLUME_RESCAN_SECS: u64 = 10;
 /// Each reading interrupts the BIOS, and fans change slowly.
 const FAN_SECS: u64 = 3;
 const FAN_ATTEMPTS: u32 = 3;
+/// HP firmware may drop fan settings that are not renewed within two minutes.
+const FAN_RENEW_SECS: u64 = 60;
 
 /// One value per sampling interval, oldest first. NaN marks values not measured yet.
 #[derive(Clone, Copy)]
@@ -132,6 +134,10 @@ pub struct Battery {
 pub struct Fans {
     pub cpu: u32,
     pub gpu: u32,
+    /// Held at full speed, by this program or another one.
+    pub max: bool,
+    /// Full speed was switched on because of the temperature.
+    pub guarded: bool,
     pub error: Option<String>,
     pub history: History,
 }
@@ -253,6 +259,9 @@ pub struct Sampler {
     fans: Option<fans::Fans>,
     fan_failures: u32,
     last_fans: Option<Instant>,
+    /// When this program last asked for full speed. None once it no longer applies.
+    fans_held: Option<Instant>,
+    heat_guard: fans::HeatGuard,
     disks: Vec<DiskHandle>,
     network_totals: Option<(String, u64, u64)>,
     process_times: HashMap<(usize, i64), i64>,
@@ -282,6 +291,8 @@ impl Sampler {
             fans: None,
             fan_failures: 0,
             last_fans: None,
+            fans_held: None,
+            heat_guard: Default::default(),
             disks: Vec::new(),
             network_totals: None,
             process_times: HashMap::new(),
@@ -307,13 +318,19 @@ impl Sampler {
         sampler
     }
 
-    pub fn sample(&mut self, interval: Duration, measure_power: bool) -> Snapshot {
+    pub fn sample(
+        &mut self,
+        interval: Duration,
+        measure_power: bool,
+        fan_limit: Option<f32>,
+    ) -> Snapshot {
         self.measure_power = measure_power;
         if self.interval != interval {
             self.interval = interval;
             self.reset_histories();
         }
         self.measure();
+        self.guard_heat(fan_limit);
         self.state.clone()
     }
 
@@ -386,6 +403,68 @@ impl Sampler {
         }
     }
 
+    /// The part that must go on while the window is minimized.
+    pub fn watch_fans(&mut self, limit: Option<f32>) {
+        if self.fans.is_none() {
+            return;
+        }
+        for gpu in self.state.gpus.iter_mut().filter(|g| !g.asleep) {
+            gpu.temp = adapter_sensors(gpu.luid).0;
+        }
+        self.measure_fans(Instant::now());
+        self.guard_heat(limit);
+    }
+
+    /// The integrated GPU's sensor also stands for the CPU, see `measure_gpus`.
+    fn guard_heat(&mut self, limit: Option<f32>) {
+        if self.fans.is_none() {
+            return;
+        }
+        let hottest = self
+            .state
+            .gpus
+            .iter()
+            .filter_map(|g| g.temp)
+            .reduce(f32::max);
+        let max = self.state.fans.as_ref().is_some_and(|f| f.max);
+        if self.heat_guard.active && !max {
+            // Another program took the fans back. Start over if it is still hot.
+            self.heat_guard = Default::default();
+        }
+        // Full speed picked by hand is not the guard's to end.
+        if !self.heat_guard.active && (max || limit.is_none()) {
+            return;
+        }
+        if let Some(on) = self.heat_guard.step(hottest, limit, Instant::now()) {
+            self.switch_fans(on);
+            self.last_fans = None;
+            self.measure_fans(Instant::now());
+        }
+        if let Some(state) = &mut self.state.fans {
+            state.guarded = self.heat_guard.active;
+        }
+    }
+
+    /// A choice made by hand, which also ends the guard's turn.
+    pub fn set_fans_max(&mut self, on: bool) {
+        self.heat_guard = Default::default();
+        if let Some(state) = &mut self.state.fans {
+            state.guarded = false;
+        }
+        self.switch_fans(on);
+    }
+
+    fn switch_fans(&mut self, on: bool) {
+        let Some(reader) = &self.fans else {
+            return;
+        };
+        if reader.set_max(on).is_ok() {
+            self.fans_held = on.then(Instant::now);
+        }
+        // Read back at once, so the interface shows what really happened.
+        self.last_fans = None;
+    }
+
     fn measure_fans(&mut self, now: Instant) {
         let (Some(reader), Some(state)) = (&self.fans, &mut self.state.fans) else {
             return;
@@ -397,6 +476,18 @@ impl Sampler {
             return;
         }
         self.last_fans = Some(now);
+        if let Ok(max) = reader.is_max() {
+            state.max = max;
+            if !max {
+                self.fans_held = None;
+            } else if self
+                .fans_held
+                .is_some_and(|t| (now - t).as_secs() >= FAN_RENEW_SECS)
+                && reader.set_max(true).is_ok()
+            {
+                self.fans_held = Some(now);
+            }
+        }
         match reader.read() {
             Ok([cpu, gpu]) => {
                 (state.cpu, state.gpu, state.error) = (cpu, gpu, None);

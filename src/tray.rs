@@ -73,6 +73,15 @@ pub fn run() {
     }
 }
 
+/// Closes the tray process from the window process.
+pub fn quit() {
+    unsafe {
+        if let Ok(tray) = FindWindowW(w!("hardware-r-tray"), PCWSTR::null()) {
+            let _ = PostMessageW(Some(tray), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,

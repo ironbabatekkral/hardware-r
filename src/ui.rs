@@ -26,6 +26,12 @@ const MIN_SIZE: (f32, f32) = (440.0, 420.0);
 const MARGIN: Pixels = px(20.0);
 const TRACE_WIDTH: Pixels = px(80.0);
 const READING_WIDTH: Pixels = px(84.0);
+const ROW_HEIGHT: f32 = 44.0;
+const TALLEST_ROW: f32 = 96.0;
+const FAN_MODES_HEIGHT: f32 = 36.0;
+const FAN_MODES: [(&str, u32); 2] = [("Oto", 0), ("Maks", 1)];
+/// From this window width on, rows stand in two columns.
+const TWO_COLUMNS: f32 = 820.0;
 const VALUE_WIDTH: Pixels = px(72.0);
 const LISTED_APPS: usize = 30;
 
@@ -128,6 +134,11 @@ struct Monitor {
     on_top: bool,
     autostart: bool,
     minimize_to_tray: bool,
+    close_to_tray: bool,
+    /// Fan mode picked but not applied yet: full speed or automatic.
+    fan_request: Option<bool>,
+    /// Full fan speed from this temperature on, in °C. 0 is off.
+    fan_limit: u32,
     gpu_power: bool,
     elevate: bool,
     interval_secs: u32,
@@ -157,12 +168,14 @@ pub fn run() {
             ..Default::default()
         };
         cx.open_window(options, |window, cx| {
-            window.on_window_should_close(cx, |window, _| {
-                save_bounds(window);
+            cx.activate(true);
+            let monitor = cx.new(|cx| Monitor::new(window, cx));
+            let closing = monitor.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                let _ = closing.update(cx, |this, _| this.leave(window));
                 true
             });
-            cx.activate(true);
-            cx.new(|cx| Monitor::new(window, cx))
+            monitor
         })
         .detach();
     });
@@ -273,7 +286,8 @@ impl Monitor {
         // Closing instead of minimizing ends this process, so GPUI and the
         // graphics driver stop costing anything until the next tray click.
         cx.observe_window_activation(window, |this, window, _| {
-            if this.minimize_to_tray && is_minimized(window) {
+            // Fan control needs this process, so then it only minimizes.
+            if this.minimize_to_tray && !this.controls_fans() && is_minimized(window) {
                 save_bounds(window);
                 window.remove_window();
             }
@@ -303,25 +317,40 @@ impl Monitor {
             // The first reading needs two measurements, taken close together.
             executor.timer(Duration::from_millis(250)).await;
             loop {
-                let Ok((interval, gpu_power)) =
-                    this.read_with(cx, |this, _| (this.interval_secs, this.gpu_power))
+                let Ok((interval, gpu_power, fan_request, fan_limit)) =
+                    this.read_with(cx, |this, _| {
+                        let limit = (this.fan_limit > 0).then_some(this.fan_limit as f32);
+                        (this.interval_secs, this.gpu_power, this.fan_request, limit)
+                    })
                 else {
                     break;
                 };
                 let interval = Duration::from_secs(interval.into());
                 if unsafe { IsIconic(HWND(handle as *mut c_void)) }.as_bool() {
+                    sampler = executor
+                        .spawn(async move {
+                            sampler.watch_fans(fan_limit);
+                            sampler
+                        })
+                        .await;
                     executor.timer(interval).await;
                     continue;
                 }
                 let snapshot;
                 (sampler, snapshot) = executor
                     .spawn(async move {
-                        let snapshot = sampler.sample(interval, gpu_power);
+                        if let Some(max) = fan_request {
+                            sampler.set_fans_max(max);
+                        }
+                        let snapshot = sampler.sample(interval, gpu_power, fan_limit);
                         (sampler, snapshot)
                     })
                     .await;
                 let alive = this.update(cx, |this, cx| {
                     this.autostart = settings::autostart();
+                    if this.fan_request == fan_request {
+                        this.fan_request = None;
+                    }
                     this.snapshot = Some(snapshot);
                     this.order_apps();
                     cx.notify();
@@ -346,6 +375,9 @@ impl Monitor {
             on_top,
             autostart: settings::autostart(),
             minimize_to_tray: settings::enabled(w!("MinimizeToTray"), true),
+            close_to_tray: settings::enabled(w!("CloseToTray"), true),
+            fan_request: None,
+            fan_limit: settings::get(w!("FanLimit")).unwrap_or(85),
             gpu_power: settings::enabled(w!("GpuPower"), false),
             elevate: settings::enabled(settings::ELEVATE, false),
             interval_secs: settings::get(w!("IntervalSecs")).unwrap_or(1).clamp(1, 5),
@@ -355,6 +387,52 @@ impl Monitor {
             show_apps: settings::enabled(w!("ShowApps"), true),
             title_bar_light: None,
         }
+    }
+
+    fn fans_max(&self) -> bool {
+        let measured = self.snapshot.as_ref().and_then(|s| s.fans.as_ref());
+        self.fan_request
+            .unwrap_or_else(|| measured.is_some_and(|fans| fans.max))
+    }
+
+    fn controls_fans(&self) -> bool {
+        let measured = self.snapshot.as_ref().and_then(|s| s.fans.as_ref());
+        measured.is_some_and(|fans| fans.error.is_none()) && (self.fan_limit > 0 || self.fans_max())
+    }
+
+    /// Runs before the window closes for good.
+    fn leave(&self, window: &Window) {
+        save_bounds(window);
+        if self.fans_max() {
+            // Nobody would be left to turn full speed off again. On its own
+            // thread because this one has a different COM apartment.
+            let _ = std::thread::spawn(|| fans::Fans::open()?.set_max(false)).join();
+        }
+        if !self.close_to_tray {
+            crate::tray::quit();
+        }
+    }
+
+    fn pick_fan_mode(&mut self, mode: u32) {
+        self.fan_request = Some(mode == 1);
+    }
+
+    fn fan_modes(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let max = self.fans_max();
+        div()
+            .flex()
+            .gap(px(4.0))
+            .children(FAN_MODES.map(|(name, value)| {
+                chip(
+                    "Fan modu",
+                    name,
+                    value,
+                    max == (value == 1),
+                    theme,
+                    cx,
+                    Self::pick_fan_mode,
+                )
+            }))
     }
 
     fn order_apps(&mut self) {
@@ -491,6 +569,11 @@ impl Monitor {
             .filter(|(_, kind)| found.iter().any(|r| r.kind == *kind))
             .map(|(name, kind)| (name, kind as u32))
             .collect();
+        let can_set_fans = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.fans.as_ref())
+            .is_some_and(|fans| fans.error.is_none());
         let mut headlines = present.clone();
         headlines.retain(|&(_, kind)| kind != Kind::Battery as u32);
         div()
@@ -559,6 +642,17 @@ impl Monitor {
                 },
             ))
             .child(self.toggle(
+                "Kapatınca tepsiye in",
+                "Kapalıyken pencereyle birlikte tepsi simgesi de kapanır.",
+                self.close_to_tray,
+                theme,
+                cx,
+                |this, _, _| {
+                    this.close_to_tray = !this.close_to_tray;
+                    settings::set(w!("CloseToTray"), this.close_to_tray as u32);
+                },
+            ))
+            .child(self.toggle(
                 "Üstte tut",
                 "Diğer pencerelerin önünde kalır.",
                 self.on_top,
@@ -584,11 +678,34 @@ impl Monitor {
             .when(fans::supported(), |d| {
                 d.child(self.toggle(
                     "Yönetici izni iste",
-                    "Fan hızı için gerekir. Pencere her açılışta Windows onayı (UAC) sorar.",
+                    "Fan hızını ve fan ayarlarını açar. Her açılışta UAC onayı sorar.",
                     self.elevate,
                     theme,
                     cx,
                     Self::toggle_elevate,
+                ))
+            })
+            .when(can_set_fans, |d| {
+                d.child(self.choice(
+                    "Fan modu",
+                    "Oto'da hızı HP ayarlar. Pencere kapanınca Oto'ya döner.",
+                    self.fans_max() as u32,
+                    &FAN_MODES,
+                    theme,
+                    cx,
+                    Self::pick_fan_mode,
+                ))
+                .child(self.choice(
+                    "Isınınca Maks",
+                    "CPU, GPU ya da iGPU bu sıcaklıkta.",
+                    self.fan_limit,
+                    &[("Kapalı", 0), ("80 °C", 80), ("85 °C", 85), ("90 °C", 90)],
+                    theme,
+                    cx,
+                    |this, value| {
+                        this.fan_limit = value;
+                        settings::set(w!("FanLimit"), value);
+                    },
                 ))
             })
             .child(self.choice(
@@ -819,7 +936,7 @@ impl Render for Monitor {
                     this.settings_open = false;
                     cx.notify();
                 } else {
-                    save_bounds(window);
+                    this.leave(window);
                     window.remove_window();
                 }
             }))
@@ -853,7 +970,56 @@ impl Render for Monitor {
             .unwrap_or(0);
         let headline = readings.remove(top);
         readings.retain(|r| self.rows & 1 << r.kind as u32 != 0);
+        let can_set_fans = s.fans.as_ref().is_some_and(|fans| fans.error.is_none());
+        let headline_fans = can_set_fans && headline.kind == Kind::Fan;
         let cores = (headline.kind == Kind::Cpu).then(|| s.cpu.cores.clone());
+
+        let viewport = window.viewport_size();
+        let columns = if viewport.width >= px(TWO_COLUMNS) {
+            2
+        } else {
+            1
+        };
+        let mut height = ROW_HEIGHT;
+        if !self.show_apps {
+            // Without the table the rows share the space it leaves.
+            let fans_listed = can_set_fans && readings.iter().any(|r| r.kind == Kind::Fan);
+            let headline_height = if cores.is_some() { 172.0 } else { 138.0 };
+            let modes = u8::from(headline_fans) + u8::from(fans_listed);
+            let taken = headline_height + f32::from(modes) * (FAN_MODES_HEIGHT + 4.0) + 60.0;
+            let lines = readings.len().div_ceil(columns).max(1) as f32;
+            height = ((f32::from(viewport.height) - taken) / lines)
+                .floor()
+                .clamp(ROW_HEIGHT, TALLEST_ROW);
+        }
+        let mut cells: Vec<Div> = readings
+            .into_iter()
+            .map(|r| {
+                let fans = can_set_fans && r.kind == Kind::Fan;
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(row(r, height, theme))
+                    .when(fans, |d| {
+                        d.child(
+                            self.fan_modes(theme, cx)
+                                .h(px(FAN_MODES_HEIGHT))
+                                .py(px(4.0)),
+                        )
+                    })
+            })
+            .collect();
+        if cells.len() % columns != 0 {
+            // Keeps the last row in its own column.
+            cells.push(div().flex_1().min_w_0());
+        }
+        let mut lines = Vec::new();
+        while !cells.is_empty() {
+            let rest = cells.split_off(columns.min(cells.len()));
+            lines.push(div().flex().gap(px(40.0)).children(cells));
+            cells = rest;
+        }
+
         // Short windows scroll everything above the footer, so the settings
         // button stays reachable at any height.
         root.child(
@@ -865,7 +1031,10 @@ impl Render for Monitor {
                 .min_h_0()
                 .overflow_y_scroll()
                 .child(headline_panel(headline, cores, theme))
-                .when(!readings.is_empty(), |d| {
+                .when(headline_fans, |d| {
+                    d.child(self.fan_modes(theme, cx).px(MARGIN).pb(px(12.0)))
+                })
+                .when(!lines.is_empty(), |d| {
                     d.child(
                         div()
                             .flex()
@@ -875,7 +1044,7 @@ impl Render for Monitor {
                             .py(px(6.0))
                             .border_t_1()
                             .border_color(theme.line)
-                            .children(readings.into_iter().map(|r| row(r, theme))),
+                            .children(lines),
                     )
                 })
                 .when(self.show_apps, |d| {
@@ -1125,7 +1294,7 @@ fn title(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-fn row(reading: Reading, theme: Theme) -> Div {
+fn row(reading: Reading, height: f32, theme: Theme) -> Div {
     let (number, unit) = reading.value;
     let name = if reading.model.is_empty() {
         reading.name
@@ -1135,7 +1304,7 @@ fn row(reading: Reading, theme: Theme) -> Div {
     div()
         .flex()
         .items_center()
-        .h(px(44.0))
+        .h(px(height))
         .child(
             div()
                 .flex()
@@ -1150,7 +1319,7 @@ fn row(reading: Reading, theme: Theme) -> Div {
             trace(history, max, theme)
                 .flex_none()
                 .w(TRACE_WIDTH)
-                .h(px(26.0))
+                .h(px(height - 18.0))
                 .ml(px(12.0))
         }))
         .child(
@@ -1262,7 +1431,7 @@ fn gpu_reading(gpu: &Gpu) -> Reading {
 fn fan_reading(fans: &Fans) -> Reading {
     // Full height at the usual top speed of a laptop fan.
     const FULL: f32 = 5000.0;
-    let (facts, value) = match &fans.error {
+    let (mut facts, value) = match &fans.error {
         Some(error) => (
             vec![Fact::plain(format!("okunamadı: {error}"))],
             ("-".into(), ""),
@@ -1275,6 +1444,12 @@ fn fan_reading(fans: &Fans) -> Reading {
             (fans.cpu.max(fans.gpu).to_string(), "rpm"),
         ),
     };
+    if fans.guarded {
+        facts.push(Fact {
+            text: "ısındı, Maks açıldı".into(),
+            warn: true,
+        });
+    }
     Reading {
         kind: Kind::Fan,
         name: "Fan".into(),
