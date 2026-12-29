@@ -49,7 +49,8 @@ diskte %5'ten az boş alan, pilde %15.
 3. Çalıştır. Dosya imzasız olduğu için SmartScreen uyarı verebilir.
 
 İlk çalıştırmada Windows ile başlama açılır; `Ayarlar` ekranından veya tepsi menüsünden kapatılabilir.
-Kaldırmak için önce onu kapat, tepsi menüsünden `Çıkış` de ve dosyayı sil.
+Kaldırmak için önce onu ve `Yönetici izni iste` ayarını kapat, tepsi menüsünden `Çıkış` de ve
+dosyayı sil. `C:\Program Files\hardware-r` klasörü kaldıysa onu da sil.
 
 ## Kullanım
 
@@ -59,8 +60,11 @@ Kaldırmak için önce onu kapat, tepsi menüsünden `Çıkış` de ve dosyayı 
 
 ## Fan modu
 
-Yalnız HP Omen ve Victus dizüstülerde vardır. `Ayarlar > Yönetici izni iste` açılınca pencere her
-açılışta UAC onayı ister ve `Fan` satırı eklenir. Tepsi her zaman izinsiz çalışır.
+Yalnız HP Omen ve Victus dizüstülerde vardır. `Ayarlar > Yönetici izni iste` açılınca Windows bir
+kez UAC onayı ister ve `Fan` satırı eklenir. Sonraki açılışlarda, program güncellenene kadar bir
+daha sorulmaz. Bunun için programın bir kopyası `C:\Program Files\hardware-r` klasörüne konur ve
+`hardware-r` adlı bir zamanlanmış görev eklenir. Ayarı kapatmak görevi siler. Tepsi her zaman
+izinsiz çalışır.
 
 - **Oto:** hızı HP'nin BIOS'u sıcaklığa göre ayarlar.
 - **Maks:** iki fan da tam hızda döner. Pencere kapatılınca Oto'ya döner.

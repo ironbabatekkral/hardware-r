@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::path::Path;
 use windows::Win32::System::Registry::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -8,6 +9,7 @@ const APPROVED: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const PERSONALIZE: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 const NAME: PCWSTR = w!("hardware-r");
+const EXE: PCWSTR = w!("Exe");
 pub const ELEVATE: PCWSTR = w!("Elevate");
 
 pub fn wide(buf: &[u16]) -> String {
@@ -117,9 +119,22 @@ pub fn set_autostart(on: bool) {
         unsafe {
             let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, NAME);
         }
-    } else if let Ok(exe) = std::env::current_exe() {
-        write_string(RUN, NAME, &format!("\"{}\" --tray", exe.display()));
+    } else if let Some(exe) = own_exe() {
+        write_string(RUN, NAME, &format!("\"{exe}\" --tray"));
     }
+}
+
+/// The elevated window runs from a copy, but Windows must start the original.
+pub fn remember_exe(exe: &Path) {
+    write_string(APP, EXE, &exe.display().to_string());
+}
+
+fn own_exe() -> Option<String> {
+    let remembered = || read_string(HKEY_CURRENT_USER, APP, EXE);
+    crate::admin::is_elevated()
+        .then(remembered)
+        .flatten()
+        .or_else(|| Some(std::env::current_exe().ok()?.display().to_string()))
 }
 
 pub fn enabled(name: PCWSTR, default: bool) -> bool {

@@ -1,8 +1,8 @@
+use crate::admin::{self, elevate, is_elevated};
 use crate::sampler::{
     Battery, Cpu, Disk, Fans, Gpu, HISTORY, History, Memory, Network, Sampler, Snapshot,
 };
-use crate::settings;
-use crate::{elevate, fans, is_elevated};
+use crate::{fans, settings};
 use gpui::{
     App, Bounds, Context, Div, FocusHandle, FontWeight, Hsla, KeyBinding, PathBuilder, Pixels,
     Role, SharedString, Stateful, TitlebarOptions, Toggled, Window, WindowAppearance, WindowBounds,
@@ -678,7 +678,7 @@ impl Monitor {
             .when(fans::supported(), |d| {
                 d.child(self.toggle(
                     "Yönetici izni iste",
-                    "Fan hızını ve fan ayarlarını açar. Her açılışta UAC onayı sorar.",
+                    "Fan hızını ve fan ayarlarını açar. UAC onayı bir kez sorulur.",
                     self.elevate,
                     theme,
                     cx,
@@ -741,7 +741,18 @@ impl Monitor {
     fn toggle_elevate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.elevate = !self.elevate;
         settings::set(settings::ELEVATE, self.elevate as u32);
-        if !self.elevate || is_elevated() {
+        if is_elevated() {
+            let change = if self.elevate {
+                admin::install
+            } else {
+                admin::uninstall
+            };
+            cx.background_executor()
+                .spawn(async move { change() })
+                .detach();
+            return;
+        }
+        if !self.elevate {
             return;
         }
         // Reopens as administrator right away. The prompt blocks its caller.

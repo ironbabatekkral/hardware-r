@@ -1,6 +1,6 @@
 [package]
 name = "hardware-r"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Windows için hafif, anlık donanım izleyici"
 license = "MIT"
@@ -23,6 +23,7 @@ features = [
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Security",
+    "Win32_Security_Authentication_Identity",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_IO",

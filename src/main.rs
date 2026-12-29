@@ -4,6 +4,7 @@
 //! lives in the notification area. `hardware-r` is the GPUI window, which exits
 //! completely when closed so nothing heavy stays in the background.
 
+mod admin;
 mod fans;
 mod nvml;
 mod sampler;
@@ -16,9 +17,8 @@ use std::process::Command;
 use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HWND};
 use windows::Win32::System::Threading::*;
-use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{PCWSTR, w};
 
 fn main() {
     efficiency_mode();
@@ -32,9 +32,12 @@ fn main() {
     }
 
     let window = w!("Local\\hardware-r-window");
-    if std::env::args().any(|arg| arg == ELEVATED) {
+    if std::env::args().any(|arg| arg == admin::ELEVATED) {
         // The window that asked for this one may still be closing.
         if (0..50).any(|_| claim(window) || pause()) {
+            if admin::is_elevated() {
+                std::thread::spawn(admin::install);
+            }
             ui::run();
         }
         return;
@@ -42,14 +45,14 @@ fn main() {
     if focus_window() {
         return;
     }
-    if !is_elevated() {
+    if !admin::is_elevated() {
         settings::first_run();
         // Started from here so that it never inherits administrator rights.
         // Exits on its own when a tray process is already running.
         spawn_self(Some("--tray"));
         if settings::enabled(settings::ELEVATE, false) {
             // A second click while Windows is still asking changes nothing.
-            if !claim(w!("Local\\hardware-r-elevating")) || elevate() {
+            if !claim(w!("Local\\hardware-r-elevating")) || admin::elevate() {
                 return;
             }
         }
@@ -59,34 +62,9 @@ fn main() {
     }
 }
 
-const ELEVATED: &str = "--elevated";
-
 fn pause() -> bool {
     std::thread::sleep(Duration::from_millis(100));
     false
-}
-
-pub fn is_elevated() -> bool {
-    unsafe { IsUserAnAdmin() }.as_bool()
-}
-
-/// Asks Windows to start the window as administrator. False if the user declined.
-pub fn elevate() -> bool {
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("runas"),
-            &HSTRING::from(exe.as_path()),
-            &HSTRING::from(ELEVATED),
-            None,
-            SW_SHOWNORMAL,
-        )
-    };
-    // Values up to 32 are error codes.
-    result.0 as usize > 32
 }
 
 /// Holds the named mutex for the life of the process. False if another has it.

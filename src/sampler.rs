@@ -306,7 +306,7 @@ impl Sampler {
                 ..Default::default()
             },
         };
-        if crate::is_elevated() && fans::supported() {
+        if crate::admin::is_elevated() && fans::supported() {
             let mut state = Fans::default();
             match fans::Fans::open() {
                 Ok(fans) => sampler.fans = Some(fans),
